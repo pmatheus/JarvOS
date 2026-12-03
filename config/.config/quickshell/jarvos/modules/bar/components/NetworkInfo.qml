@@ -23,6 +23,11 @@ StyledRect {
     // Distinct from vpnConnected, which is Tailscale's BackendState.
     readonly property var tunnels: VpnTunnels.tunnels ?? []
     readonly property bool tunnelUp: tunnels.length > 0
+    // A login in flight. Shown on the chip so a closed menu is not silence.
+    readonly property var vpnLogins: VpnTunnels.connectingSessionViews ?? []
+    readonly property bool vpnConnecting: vpnLogins.length > 0
+    readonly property bool vpnNeedsCode: vpnLogins.some(s => s.stage === "prompt")
+    readonly property color vpnPending: Colours.palette.m3tertiary
     readonly property string tunnelLabel: tunnels.map(t => {
         const name = t.profile || t.iface || "vpn";
         return `${name} ${t.ip}`;
@@ -201,24 +206,49 @@ StyledRect {
                 spacing: Appearance.spacing.small
 
                 MaterialIcon {
+                    id: vpnIcon
+
                     Layout.alignment: Qt.AlignVCenter
-                    text: root.tunnelUp ? "vpn_key" : "vpn_key_off"
-                    color: root.tunnelUp ? Colours.palette.m3primary : Qt.alpha(root.colour, 0.4)
+                    text: root.vpnNeedsCode ? "password" : root.tunnelUp || root.vpnConnecting ? "vpn_key" : "vpn_key_off"
+                    color: root.vpnConnecting && !root.tunnelUp ? root.vpnPending : root.tunnelUp ? Colours.palette.m3primary : Qt.alpha(root.colour, 0.4)
 
                     Behavior on color {
                         ColorAnimation {
                             duration: 300
                         }
                     }
+
+                    SequentialAnimation on opacity {
+                        running: root.vpnConnecting
+                        loops: Animation.Infinite
+                        alwaysRunToEnd: true
+
+                        NumberAnimation {
+                            to: 0.35
+                            duration: 600
+                            easing.type: Easing.InOutSine
+                        }
+                        NumberAnimation {
+                            to: 1
+                            duration: 600
+                            easing.type: Easing.InOutSine
+                        }
+                    }
                 }
 
                 StyledText {
                     Layout.alignment: Qt.AlignVCenter
-                    text: root.tunnelUp ? root.tunnelLabel : "OFF"
+                    text: {
+                        if (root.vpnNeedsCode && !root.tunnelUp)
+                            return "CODE";
+                        if (root.vpnConnecting && !root.tunnelUp)
+                            return `${(root.vpnLogins[0]?.profile ?? "VPN").toUpperCase()}…`;
+                        return root.tunnelUp ? root.tunnelLabel : "OFF";
+                    }
                     font.pointSize: Appearance.font.size.smaller
                     font.family: Appearance.font.family.mono
                     font.bold: true
-                    color: root.tunnelUp ? Colours.palette.m3primary : Qt.alpha(root.colour, 0.4)
+                    color: root.vpnConnecting && !root.tunnelUp ? root.vpnPending : root.tunnelUp ? Colours.palette.m3primary : Qt.alpha(root.colour, 0.4)
 
                     Behavior on color {
                         ColorAnimation {

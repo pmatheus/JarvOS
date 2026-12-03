@@ -93,9 +93,10 @@ CustomMouseArea {
             const isTrayMenu = popouts.currentName.startsWith("traymenu");
             const hasSubMenu = isTrayMenu && (popouts.current?.depth > 1);
 
-            // A VPN login waiting on a 2FA code must survive the mouse leaving:
-            // the user is about to type into it.
-            const holdsVpnPrompt = popouts.currentName === "vpn" && VpnTunnels.connectingSessionViews.some(s => s?.stage === "prompt");
+            // A VPN login waiting on a 2FA code, or on the verdict for one,
+            // must survive the mouse leaving: the menu is the only place that
+            // says whether the code worked.
+            const holdsVpnPrompt = popouts.currentName === "vpn" && VpnTunnels.holdsMenu;
 
             if ((!isTrayMenu || !hasSubMenu) && !holdsVpnPrompt) {
                 popouts.hasCurrent = false;
@@ -234,8 +235,11 @@ CustomMouseArea {
             const isTrayMenu = popouts.currentName.startsWith("traymenu");
             const hasSubMenu = isTrayMenu && (popouts.current?.depth > 1);
             const inPopout = inPopoutBounds(panels.popouts, x, y) && !inNotificationArea(x, y);
+            // Same hold as on leaving the window: moving the mouse after
+            // pressing Enter on a code used to close the menu mid-login.
+            const holdsVpn = popouts.currentName === "vpn" && VpnTunnels.holdsMenu;
 
-            if (popouts.hasCurrent && (!isTrayMenu || !hasSubMenu) && !inPopout) {
+            if (popouts.hasCurrent && (!isTrayMenu || !hasSubMenu) && !inPopout && !holdsVpn) {
                 popouts.hasCurrent = false;
                 bar.closeTray();
             }

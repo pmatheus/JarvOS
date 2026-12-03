@@ -30,11 +30,32 @@ Singleton {
     readonly property var connectedProfiles: tunnels.map(t => t.profile).filter(p => p)
 
     // Sessions are keyed by profile name and run independently:
-    // phase: "" | "auth" (connecting) ; stage: portal/prompt/browser/tunnel/error.
+    // phase: "" | "auth" | "prompt" ; stage moves forward through
+    // portal → prompt/browser → verifying → tunnel, or ends in error.
     property var sessions: ({})
     property var sessionViews: []
     property var connectingSessionViews: []
     property var errorSessionViews: []
+    // Names only, so the menu's login cards are created once per login and
+    // bind to the live session, instead of being rebuilt on every line the
+    // client prints (which restarted the spinner and made it flicker).
+    property var connectingNames: []
+
+    // Profiles whose tunnel came up moments ago: the menu shows them as
+    // "Connected" for a beat, so success is something you see, not infer.
+    property var justConnected: ({})
+    readonly property var justConnectedNames: Object.keys(justConnected)
+
+    // A code has been sent, or the tunnel is coming up: poll fast so the
+    // switch to "connected" follows the client within a fraction of a second.
+    readonly property bool settling: connectingSessionViews.some(s => s.stage === "verifying" || s.stage === "tunnel")
+
+    // The menu must stay open while the user is typing a code, waiting on
+    // its verdict, or looking at the result. A browser login happens
+    // elsewhere, so it does not pin the menu.
+    readonly property bool holdsMenu: justConnectedNames.length > 0 || connectingSessionViews.some(s => s.stage === "prompt" || s.stage === "verifying" || (s.stage === "tunnel" && s.answered))
+
+    property string _viewsKey: ""
 
     property bool addBusy: false
     property string addError: ""
@@ -76,7 +97,9 @@ Singleton {
                 phase: session.phase ?? "",
                 stage: session.stage ?? "",
                 promptLabel: session.promptLabel ?? "",
-                errorText: session.errorText ?? ""
+                errorText: session.errorText ?? "",
+                notice: session.notice ?? "",
+                answered: session.answered === true
             };
 
             if (snapshot.phase !== "" || snapshot.stage === "error") {
@@ -88,9 +111,27 @@ Singleton {
             }
         }
 
+        // examine() runs on every chunk of client output; most chunks change
+        // nothing the menu shows. Reassigning anyway would rebuild every
+        // card bound to these lists.
+        const key = JSON.stringify(all);
+        if (key === root._viewsKey)
+            return;
+        root._viewsKey = key;
+
         root.sessionViews = all;
         root.connectingSessionViews = active;
         root.errorSessionViews = errors;
+
+        const names = active.map(v => v.profile);
+        if (names.join("\n") !== root.connectingNames.join("\n"))
+            root.connectingNames = names;
+    }
+
+    function _markConnected(name: string): void {
+        const next = Object.assign({}, root.justConnected);
+        next[name] = Date.now();
+        root.justConnected = next;
     }
 
     function _addSession(name: string): var {
@@ -194,14 +235,18 @@ Singleton {
         command: ["jarvos-vpn", "status", "--json"]
         stdout: StdioCollector {
             onStreamFinished: {
+                // Reassigned only on change: the menu's tunnel cards are
+                // rebuilt whenever this list is.
+                let next = [];
                 try {
                     const obj = JSON.parse(text);
                     root.connected = obj.connected === true;
-                    root.tunnels = obj.tunnels ?? [];
+                    next = obj.tunnels ?? [];
                 } catch (e) {
                     root.connected = false;
-                    root.tunnels = [];
                 }
+                if (JSON.stringify(next) !== JSON.stringify(root.tunnels))
+                    root.tunnels = next;
 
             // The profile being connected has appeared: authentication is
             // over, whatever the client still prints.
@@ -209,8 +254,11 @@ Singleton {
             if (sessions.length > 0) {
                 for (let i = 0; i < sessions.length; i++) {
                     const profile = sessions[i]?.profile;
-                    if (profile && root.connectedProfiles.includes(profile))
+                    if (profile && root.connectedProfiles.includes(profile)) {
+                        if (sessions[i].phase !== "")
+                            root._markConnected(profile);
                         root._removeSession(profile);
+                    }
                 }
             }
             }
@@ -267,12 +315,51 @@ Singleton {
         property string stage: ""
         property string promptLabel: ""
         property string errorText: ""
+        // A one-line note about the last answer, e.g. a rejected code.
+        property string notice: ""
         property string transcript: ""
         property string pendingCommand: ""
         property bool isRunning: phase !== ""
         property bool cancelRequested: false
+        // When the current stage began, for the menu's elapsed counter.
+        property real stageSince: 0
+        // Set once a code has been sent; tells "tunnel" after a code apart
+        // from a tunnel the client brought up on its own.
+        property bool answered: false
+        property string lastAnswerLabel: ""
+        // How much of each stream had been read when the code was sent.
+        // Stage detection after an answer looks only past these marks, so the
+        // "Connected to …" printed before the prompt cannot drag the stage
+        // back to "Contacting the server".
+        property int outMark: 0
+        property int errMark: 0
+        property int outLength: 0
+        property int errLength: 0
 
         signal stateChanged()
+
+        function rank(stage: string): int {
+            switch (stage) {
+            case "portal":
+                return 0;
+            case "prompt":
+            case "browser":
+                return 1;
+            case "verifying":
+                return 2;
+            case "tunnel":
+                return 3;
+            default:
+                return -1;
+            }
+        }
+
+        function setStage(stage: string): void {
+            if (session.stage === stage)
+                return;
+            session.stage = stage;
+            session.stageSince = Date.now();
+        }
 
         function lastMeaningfulLine(): string {
             const lines = session.transcript.split("\n").map(l => l.trim()).filter(l => l.length > 0);
@@ -289,34 +376,59 @@ Singleton {
             return "The client exited without saying why";
         }
 
-        function examine(full: string): void {
+        function examine(full: string, isErr: bool): void {
             if (full.length === 0)
                 return;
 
+            if (isErr)
+                session.errLength = full.length;
+            else
+                session.outLength = full.length;
             session.transcript = full.slice(-2000);
 
             if (session.phase !== "auth")
                 return;
 
             const tail = full.replace(/\s+$/, "");
-            const m = tail.match(/([A-Za-z][A-Za-z ()\\/-]{0,40}):$/);
+            const mark = isErr ? session.errMark : session.outMark;
+            const fresh = session.answered ? full.slice(Math.min(mark, full.length)) : full;
+
+            // A prompt waiting for input. Only new output can hold one: the
+            // prompt already answered is still at the end of the old text.
+            const m = fresh.replace(/\s+$/, "").length > 0 ? tail.match(/([A-Za-z][A-Za-z ()\\/-]{0,40}):$/) : null;
             if (m) {
+                // The same prompt again right after an answer means the
+                // server turned the code down and asked for another.
+                if (session.answered && m[1] === session.lastAnswerLabel)
+                    session.notice = "That code was not accepted. Enter a new one.";
                 session.promptLabel = m[1];
                 session.phase = "prompt";
-                session.stage = "prompt";
+                session.setStage("prompt");
                 session.stateChanged();
                 root._refreshSessionViews();
                 return;
             }
 
-            if (/browser|Open the following URL|authentication URL|Raising auth window/i.test(tail))
-                session.stage = "browser";
-            else if (/Connected as |Configured as |ESP session|DTLS|Established|Connected to the gateway|Connected to VPN/i.test(tail))
-                session.stage = "tunnel";
-            else if (/Connected to |GET https|POST https|SSL negotiation|prelogin/i.test(tail))
-                session.stage = "portal";
-            session.stateChanged();
-            root._refreshSessionViews();
+            let next = "";
+            if (/fortisslvpn|CONNECT response|Connected as |Configured as |ESP session|DTLS|Established|Connected to the gateway|Connected to VPN/i.test(fresh))
+                next = "tunnel";
+            else if (/browser|Open the following URL|authentication URL|Raising auth window/i.test(fresh))
+                next = "browser";
+            else if (/Connected to |GET https|POST https|SSL negotiation|prelogin/i.test(fresh))
+                next = "portal";
+
+            // Stages only move forward; the client repeats itself.
+            if (next !== "" && session.rank(next) > session.rank(session.stage)) {
+                session.setStage(next);
+                if (next === "tunnel")
+                    session.notice = "";
+                session.stateChanged();
+                root._refreshSessionViews();
+                // The tunnel is about to exist: look now rather than at the
+                // next poll.
+                if (next === "tunnel")
+                    root.refresh();
+            }
         }
 
         function start(): void {
@@ -328,8 +440,16 @@ Singleton {
             session.transcript = "";
             session.promptLabel = "";
             session.errorText = "";
+            session.notice = "";
+            session.answered = false;
+            session.lastAnswerLabel = "";
+            session.outMark = 0;
+            session.errMark = 0;
+            session.outLength = 0;
+            session.errLength = 0;
             session.phase = "auth";
-            session.stage = "portal";
+            session.stage = "";
+            session.setStage("portal");
             session.cancelRequested = false;
             session.stateChanged();
             root._refreshSessionViews();
@@ -345,12 +465,17 @@ Singleton {
         function answer(text: string): void {
             if (text.length === 0 || !conn.running)
                 return;
+            session.outMark = session.outLength;
+            session.errMark = session.errLength;
+            session.lastAnswerLabel = session.promptLabel;
+            session.answered = true;
+            session.notice = "";
             conn.write(text + "\n");
             session.phase = "auth";
-            session.stage = "tunnel";
-            session.promptLabel = "";
+            session.setStage("verifying");
             session.stateChanged();
             root._refreshSessionViews();
+            root.refresh();
         }
 
         function cancel(): void {
@@ -373,6 +498,7 @@ Singleton {
             session.stage = "";
             session.promptLabel = "";
             session.errorText = "";
+            session.notice = "";
             session.stateChanged();
             root._refreshSessionViews();
         }
@@ -445,11 +571,11 @@ Singleton {
 
             stdout: StdioCollector {
                 waitForEnd: false
-                onTextChanged: session.examine(text)
+                onTextChanged: session.examine(text, false)
             }
             stderr: StdioCollector {
                 waitForEnd: false
-                onTextChanged: session.examine(text)
+                onTextChanged: session.examine(text, true)
             }
 
             onExited: (code, status) => {
@@ -470,8 +596,9 @@ Singleton {
                 }
 
                 if (wasLoggingIn && code !== 0) {
+                    const rejected = session.answered && session.rank(session.stage) < session.rank("tunnel");
                     session.stage = "error";
-                    session.errorText = session.lastMeaningfulLine();
+                    session.errorText = rejected ? `The server refused the login — ${session.lastMeaningfulLine()}` : session.lastMeaningfulLine();
                     session.stateChanged();
                     root._refreshSessionViews();
                     root.refresh();
@@ -496,9 +623,29 @@ Singleton {
     }
 
     Timer {
-        interval: 2000
+        interval: root.settling ? 600 : 2000
         repeat: true
         running: root.connectingSessionViews.length > 0 || root.connected
         onTriggered: root.refresh()
+    }
+
+    // Retires the "Connected" beat.
+    Timer {
+        interval: 250
+        repeat: true
+        running: root.justConnectedNames.length > 0
+        onTriggered: {
+            const now = Date.now();
+            const next = {};
+            let changed = false;
+            for (const [name, at] of Object.entries(root.justConnected)) {
+                if (now - at < 2500)
+                    next[name] = at;
+                else
+                    changed = true;
+            }
+            if (changed)
+                root.justConnected = next;
+        }
     }
 }
